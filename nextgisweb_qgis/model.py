@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from datetime import date, datetime, time
+from contextlib import closing
+from datetime import datetime, time
 from enum import Enum
 from io import BytesIO
+from itertools import chain
+from math import isfinite
 from os.path import normpath
 from os.path import sep as path_sep
 from pathlib import Path
@@ -78,6 +81,7 @@ from qgis_headless import (
     LT_RASTER,
     LT_VECTOR,
     Layer,
+    LayerSchema,
     MapRequest,
     Style,
     StyleFormat,
@@ -383,6 +387,7 @@ class QgisRasterStyle(QgisStyleMixin, Resource):
         return {
             "format": _FORMAT_2_HEADLESS[self.qgis_format],
             "layer_type": LT_RASTER,
+            "layer_schema": _raster_schema(self.raster_layer),
         }
 
 
@@ -501,37 +506,32 @@ class QgisVectorStyle(QgisStyleMixin, Resource):
         if style_attrs is not None:
             style_attrs = {attr.lower() for attr in style_attrs}
 
-        qhl_fields = []
-        cnv_fields = []
-        qry_fields = []
-
-        for field in feature_layer.fields:
-            fkeyname = field.keyname
-            if (style_attrs is not None) and (fkeyname.lower() not in style_attrs):
-                continue
-            field_to_qgis = _FIELD_TYPE_TO_QGIS[field.datatype]
-            qhl_fields.append((fkeyname, field_to_qgis[0]))
-            cnv_fields.append((fkeyname, field_to_qgis[1]))
-            qry_fields.append(fkeyname)
-
-        feature_query.fields(*qry_fields)
-
-        features = []
-        for feat in feature_query():
-            features.append(
-                (
-                    feat.id,
-                    feat.geom.wkb,
-                    tuple([convert(feat.fields[field]) for field, convert in cnv_fields]),
-                )
-            )
-
-        if len(features) == 0:
-            return None
-
-        layer = Layer.from_data(
-            _GEOM_TYPE_TO_QGIS[geometry_type], crs, tuple(qhl_fields), tuple(features)
+        fields = tuple(
+            (field.keyname, field.datatype)
+            for field in feature_layer.fields
+            if style_attrs is None or field.keyname.lower() in style_attrs
         )
+        feature_query.fields(*(name for name, _ in fields))
+        features = (
+            (
+                feat.id,
+                feat.geom.wkb,
+                tuple(
+                    _render_field_value(datatype, feat.fields[name]) for name, datatype in fields
+                ),
+            )
+            for feat in feature_query()
+        )
+        with closing(features):
+            first = next(features, None)
+            if first is None:
+                return None
+            layer = Layer.from_data(
+                _GEOM_TYPE_TO_QGIS[geometry_type],
+                crs,
+                tuple((name, _FIELD_TYPE_TO_QGIS[datatype]) for name, datatype in fields),
+                chain((first,), features),
+            )
 
         idx = mreq.add_layer(layer, style)
 
@@ -612,6 +612,7 @@ class QgisVectorStyle(QgisStyleMixin, Resource):
             "format": _FORMAT_2_HEADLESS[self.qgis_format],
             "layer_type": LT_VECTOR,
             "layer_geometry_type": _GEOM_TYPE_TO_QGIS[self.feature_layer.geometry_type],
+            "layer_schema": _vector_schema(self.feature_layer),
         }
 
 
@@ -793,7 +794,11 @@ _style_cache = LRUCache(maxsize=256)
 
 def _cache_key(
     qgis_style: QgisRasterStyle | QgisVectorStyle,
-) -> int | str | tuple[str, datetime | None, str]:
+) -> (
+    int
+    | tuple[str, str, str, int, int, int]
+    | tuple[str, datetime | None, str, str | None, tuple[tuple[str, str], ...]]
+):
     if qgis_style.qgis_format == QgisStyleFormat.DEFAULT:
         return qgis_style.id
 
@@ -804,14 +809,41 @@ def _cache_key(
         uuid = UUID(int=2**127 + qgis_style.qgis_fileobj_id, version=4).hex
 
     if isinstance(qgis_style, QgisRasterStyle):
-        return uuid
+        raster = qgis_style.raster_layer
+        return (uuid, raster.srs.wkt, raster.dtype, raster.band_count, raster.xsize, raster.ysize)
 
     sml = qgis_style.svg_marker_library
+    vector = qgis_style.feature_layer
     return (
         uuid,
         None if sml is None else sml.tstamp,
-        qgis_style.ensure_parent(FeatureLayerMixin).geometry_type,
+        vector.geometry_type,
+        None if vector.srs is None else vector.srs.wkt,
+        tuple((field.keyname, field.datatype) for field in vector.fields),
     )
+
+
+def _vector_schema(layer: FeatureLayerMixin) -> LayerSchema | None:
+    if layer.srs is None:
+        return None
+    return LayerSchema.vector(
+        CRS.from_wkt(layer.srs.wkt),
+        _GEOM_TYPE_TO_QGIS[layer.geometry_type],
+        [(field.keyname, _FIELD_TYPE_TO_QGIS[field.datatype]) for field in layer.fields],
+    )
+
+
+def _raster_schema(layer: RasterLayer) -> LayerSchema | None:
+    if not layer.dtype or not layer.band_count or not layer.xsize or not layer.ysize:
+        return None
+    try:
+        # RasterLayer rejects mixed band types on import; persisted metadata is enough.
+        return LayerSchema.raster(
+            CRS.from_wkt(layer.srs.wkt), [layer.dtype] * layer.band_count, layer.xsize, layer.ysize
+        )
+    except ValueError:
+        # A GDAL data type may not have an equivalent in the running QGIS version.
+        return None
 
 
 @inject()
@@ -846,6 +878,9 @@ def _read_style(
 
     if is_vector:
         params["svg_resolver"] = path_resolver_factory(qgis_style.svg_marker_library)
+        params["layer_schema"] = _vector_schema(qgis_style.feature_layer)
+    elif isinstance(qgis_style.parent, RasterLayer):
+        params["layer_schema"] = _raster_schema(qgis_style.parent)
 
     # User-defined SLD
     if qgis_style.qgis_format == QgisStyleFormat.SLD:
@@ -916,28 +951,34 @@ def maintenance(comp: QgisComponent) -> None:
                     logger.warning(f"QGIS style (id={resource.id}) error: {e}")
 
 
-def _convert_none(v: None) -> None:
-    return v
+def _supports_native_json(value: Any, depth: int = 0) -> bool:
+    if isinstance(value, dict):
+        return depth < 64 and all(
+            isinstance(key, str) and _supports_native_json(item, depth + 1)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return depth < 64 and all(_supports_native_json(item, depth + 1) for item in value)
+    if isinstance(value, int):
+        return -(1 << 63) <= value < (1 << 63)
+    if isinstance(value, float):
+        return isfinite(value)
+    return value is None or isinstance(value, str)
 
 
-def _convert_json(v: dict | None) -> str | None:
-    if v is not None:
-        return json_dumps(v)
-
-
-def _convert_date(v: date | None) -> tuple[int, int, int] | None:
-    if v is not None:
-        return v.timetuple()[0:3]
-
-
-def _convert_time(v: time | None) -> tuple[int, int, int] | None:
-    if v is not None:
-        return (v.hour, v.minute, v.second)
-
-
-def _convert_datetime(v: datetime | None) -> tuple[int, int, int, int, int, int] | None:
-    if v is not None:
-        return v.timetuple()[0:6]
+def _render_field_value(datatype: str, value: Any) -> Any:
+    # Preserve the existing wall-clock time and second precision for these fields.
+    if datatype == FIELD_TYPE.DATETIME and isinstance(value, datetime):
+        if value.tzinfo is not None or value.microsecond:
+            return (value.year, value.month, value.day, value.hour, value.minute, value.second)
+    elif datatype == FIELD_TYPE.TIME and isinstance(value, time):
+        if value.tzinfo is not None or value.microsecond:
+            return (value.hour, value.minute, value.second)
+    elif datatype == FIELD_TYPE.JSON and value is not None:
+        # JSONB allows non-objects and values beyond the native converter's limits.
+        if not isinstance(value, dict) or not _supports_native_json(value):
+            return json_dumps(value)
+    return value
 
 
 def _reraise_qgis_exception(exc: Exception, cls: type[UserException]) -> None:
@@ -950,13 +991,13 @@ def _reraise_qgis_exception(exc: Exception, cls: type[UserException]) -> None:
 
 
 _FIELD_TYPE_TO_QGIS = {
-    FIELD_TYPE.INTEGER: (Layer.FT_INTEGER, _convert_none),
-    FIELD_TYPE.BIGINT: (Layer.FT_INTEGER64, _convert_none),
-    FIELD_TYPE.REAL: (Layer.FT_REAL, _convert_none),
-    FIELD_TYPE.STRING: (Layer.FT_STRING, _convert_none),
-    FIELD_TYPE.DATE: (Layer.FT_DATE, _convert_date),
-    FIELD_TYPE.TIME: (Layer.FT_TIME, _convert_time),
-    FIELD_TYPE.DATETIME: (Layer.FT_DATETIME, _convert_datetime),
-    FIELD_TYPE.BOOLEAN: (Layer.FT_BOOLEAN, _convert_none),
-    FIELD_TYPE.JSON: (Layer.FT_JSON, _convert_json),
+    FIELD_TYPE.INTEGER: Layer.FT_INTEGER,
+    FIELD_TYPE.BIGINT: Layer.FT_INTEGER64,
+    FIELD_TYPE.REAL: Layer.FT_REAL,
+    FIELD_TYPE.STRING: Layer.FT_STRING,
+    FIELD_TYPE.DATE: Layer.FT_DATE,
+    FIELD_TYPE.TIME: Layer.FT_TIME,
+    FIELD_TYPE.DATETIME: Layer.FT_DATETIME,
+    FIELD_TYPE.BOOLEAN: Layer.FT_BOOLEAN,
+    FIELD_TYPE.JSON: Layer.FT_JSON,
 }
