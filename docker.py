@@ -1,4 +1,4 @@
-# // crater >= 2.3.0.dev0
+# // crater >= 2.3.0.dev2
 
 from ngwdocker import PackageBase
 from ngwdocker.base import AppImage
@@ -23,8 +23,12 @@ def on_apt(event):
             _with_qgis_version("ngqgis-providers-common"),
         )
     else:
+        if qgis_mirror := event.image.context.mirrors_apt.get("qgis"):
+            url = qgis_mirror["url"]
+        else:
+            url = "https://qgis.org/ubuntu-ltr"
         event.add_repository(
-            "deb https://qgis.org/ubuntu-ltr $(lsb_release -sc) main",
+            f"deb {url} $(lsb_release -sc) main",
             # Alternative URL: https://qgis.org/downloads/qgis-archive-keyring.gpg
             key="https://download.qgis.org/downloads/qgis-archive-keyring.gpg",
         )
