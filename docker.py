@@ -23,15 +23,12 @@ def on_apt(event):
             _with_qgis_version("ngqgis-providers-common"),
         )
     else:
-        if qgis_mirror := event.image.context.mirrors_apt.get("qgis"):
-            url = qgis_mirror["url"]
-        else:
-            url = "https://qgis.org/ubuntu-ltr"
-        event.add_repository(
-            f"deb {url} $(lsb_release -sc) main",
-            # Alternative URL: https://qgis.org/downloads/qgis-archive-keyring.gpg
-            key="https://download.qgis.org/downloads/qgis-archive-keyring.gpg",
+        # Alternative key URL: https://qgis.org/downloads/qgis-archive-keyring.gpg
+        url, key = event.image.context.apt_mirror(
+            "https://qgis.org/ubuntu-ltr",
+            "https://download.qgis.org/downloads/qgis-archive-keyring.gpg",
         )
+        event.add_repository(f"deb {url} $(lsb_release -sc) main", key=key)
 
         # Package qgis-providers-common is required to get standard icons working.
         # TODO: Don't install package with its dependecies, just download it and
