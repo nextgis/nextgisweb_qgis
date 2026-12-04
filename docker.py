@@ -17,28 +17,16 @@ def on_apt(event):
     def _with_qgis_version(pkg):
         return f'"{pkg}={qgis_version}"' if qgis_version else pkg
 
-    if event.image.package.apt_repository.get("nextgis_rm"):
-        event.package(
-            _with_qgis_version("libngqgis-dev"),
-            _with_qgis_version("ngqgis-providers-common"),
-        )
-    else:
-        # Alternative key URL: https://qgis.org/downloads/qgis-archive-keyring.gpg
-        url, key = event.image.context.apt_mirror(
-            "https://qgis.org/ubuntu-ltr",
-            "https://download.qgis.org/downloads/qgis-archive-keyring.gpg",
-        )
-        event.add_repository(f"deb {url} $(lsb_release -sc) main", key=key)
+    url = "https://qgis.org/ubuntu-ltr"
+    key = "https://download.qgis.org/downloads/qgis-archive-keyring.gpg"  # Alt URL: https://qgis.org/downloads/qgis-archive-keyring.gpg
+    event.add_repository(f"{url} $(lsb_release -sc) main", key=key)
 
-        # Package qgis-providers-common is required to get standard icons working.
-        # TODO: Don't install package with its dependecies, just download it and
-        # extract files to /usr/share/qgis/svg
-        event.package(
-            _with_qgis_version("libqgis-dev"),
-            _with_qgis_version("qgis-providers-common"),
-        )
-
+    # Package qgis-providers-common is required to get standard icons working.
+    # TODO: Don't install package with its dependecies, just download it and
+    # extract files to /usr/share/qgis/svg
     event.package(
+        _with_qgis_version("libqgis-dev"),
+        _with_qgis_version("qgis-providers-common"),
         "build-essential",
         "cmake",
         "qt5-image-formats-plugins",
@@ -53,9 +41,7 @@ def on_package_files(event):
 
 @AppImage.on_virtualenv.handler
 def on_virtualenv(event):
-    event.before_install(
-        f"{event.path}/bin/pip install --no-cache-dir package/nextgisweb_qgis/qgis_headless"
-    )
+    event.before_install(f"{event.path}/bin/pip install package/nextgisweb_qgis/qgis_headless")
 
 
 @AppImage.on_config.handler
