@@ -1,4 +1,4 @@
-# // crater >= 2.3.0.dev2
+# // crater >= 2.4.0.dev0
 
 from ngwdocker import PackageBase
 from ngwdocker.base import AppImage
@@ -10,16 +10,21 @@ class Package(PackageBase):
 
 
 @AppImage.on_apt.handler
-def on_apt(event):
-    this_package = event.image.context.packages.get("nextgisweb_qgis")
+def on_apt(event: AppImage.on_apt) -> None:
+    this_package = event.context.packages.get("nextgisweb_qgis")
     qgis_version = this_package.settings.get("qgis_version")
 
     def _with_qgis_version(pkg):
         return f'"{pkg}={qgis_version}"' if qgis_version else pkg
 
-    url = "https://qgis.org/ubuntu-ltr"
-    key = "https://download.qgis.org/downloads/qgis-archive-keyring.gpg"  # Alt URL: https://qgis.org/downloads/qgis-archive-keyring.gpg
-    event.add_repository(f"{url} $(lsb_release -sc) main", key=key)
+    event.add_repository(
+        name="qgis",
+        url="https://qgis.org/ubuntu-ltr",
+        suite="$(lsb_release -sc)",
+        component="main",
+        # Alt URL: https://qgis.org/downloads/qgis-archive-keyring.gpg
+        key="https://download.qgis.org/downloads/qgis-archive-keyring.gpg",
+    )
 
     # Package qgis-providers-common is required to get standard icons working.
     # TODO: Don't install package with its dependecies, just download it and
@@ -41,7 +46,10 @@ def on_package_files(event):
 
 @AppImage.on_virtualenv.handler
 def on_virtualenv(event):
-    event.before_install(f"{event.path}/bin/pip install package/nextgisweb_qgis/qgis_headless")
+    event.prologue(
+        "qgis_headless_src=${CRATER_ROOT}/package/nextgisweb_qgis/qgis_headless",
+    )
+    event.requirement("$qgis_headless_src")
 
 
 @AppImage.on_config.handler
